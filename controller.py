@@ -102,13 +102,17 @@ class HeatPumpController:
 
         Priority order ensures unambiguous classification:
         dhw          compressor on + DHW valve (takes priority over all)
-        dormant      building circuit flow == 0
         heating      compressor on + heating valve
+        dormant      building circuit flow == 0
         circulating  circuit running, compressor off
+
+        heating is checked before dormant because the compressor speed and
+        valve are more reliable than the flow reading: during eBUS errors the
+        flow occasionally reads 0 once while the compressor keeps running.
         """
         if telemetry.is_making_dhw():      return "dhw"
-        if telemetry.circuit_off():     return "dormant"
         if telemetry.is_heating():         return "heating"
+        if telemetry.circuit_off():     return "dormant"
         if telemetry.circuit_running(): return "circulating"
         return "dormant"                # telemetry not yet available
 
