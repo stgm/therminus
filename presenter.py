@@ -3,6 +3,8 @@ from controller import HeatPumpController
 
 def badge(controller: HeatPumpController) -> dict:
     """Badge label and CSS class for the current state. Called with state_lock held."""
+    if controller.state == "AUTO":
+        return {"label": "Starting",        "cls": "off",        "active": False}
     if controller.state == "DHW":
         return {"label": "Water",           "cls": "dhw",        "active": False}
     if controller.state == "DHW_WAIT":
@@ -23,6 +25,9 @@ def status_sentence(controller: HeatPumpController) -> str:
     """Plain-language explanation of the current state. Called with state_lock held."""
     if controller.current_temp() is None:
         return "Waking up, waiting for the first temperature reading."
+
+    if controller.state == "AUTO":
+        return "Waking up, checking what the heat pump is doing."
 
     if controller.state == "DHW":
         return "Casually loading the hot water tank."

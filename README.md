@@ -51,9 +51,11 @@ After the rest period, two conditions can trigger a move to RUNNING:
   itself hasn't cooled enough yet.
 
 **RUNNING** — Therminus writes a proportional setpoint:
-`SETPOINT + KP × (SETPOINT − room_temp)`. The pump responds by heating the
-floor to whatever water temperature its heating curve prescribes for that
-demand level. RUNNING ends when:
+`SETPOINT + KP × (SETPOINT − room_temp) + offset`, where
+`offset = OUTDOOR_GAIN × max(0, OUTDOOR_BELOW − outdoor_temp)` raises the
+setpoint in cold weather before the room cools down. The pump responds by
+heating the floor to whatever water temperature its heating curve prescribes
+for that demand level. RUNNING ends when:
 
 - the room rises above `SETPOINT + BAND` (room is warm enough), or
 - the pump's compressor stops while the three-way valve confirms it was on
@@ -195,13 +197,15 @@ All configuration lives at the top of `app.py` and `controller.py`.
 | `EBUSD_PORT`         | `8888`      | ebusd port                                           |
 | `SETPOINT`           | `21.0`      | Desired room temperature (°C)                        |
 | `KP`                 | `1.0`       | Proportional gain (1°C error → 1°C nudge)            |
+| `OUTDOOR_GAIN`       | `0.40`      | Setpoint added per °C outdoor below `OUTDOOR_BELOW`  |
+| `OUTDOOR_BELOW`      | `5.0`       | Outdoor temp (°C) below which the offset applies     |
 | `BAND`               | `0.3`       | Deadband around setpoint (°C)                        |
 | `T_MIN_REST_SHORT`   | `1800`      | Rest after room-temp stop (30 min)                   |
 | `T_MIN_REST_LONG`    | `3600`      | Rest after compressor-off stop (60 min)              |
 | `IDLE_TEMP`          | `15.0`      | Fake setpoint written while resting (°C)             |
 | `FLOOR_COMFORT_TEMP` | `25.0`      | Flow temp below which a cold-floor run is triggered  |
 | `TARGET_MIN`         | `16.0`      | Minimum fake setpoint ever written (°C)              |
-| `TARGET_MAX`         | `24.0`      | Maximum fake setpoint ever written (°C)              |
+| `TARGET_MAX`         | `25.0`      | Maximum fake setpoint ever written (°C)              |
 | `LATITUDE`           | `52.3`  | Your latitude for weather                            |
 | `LONGITUDE`          | `4.98`   | Your longitude for weather                           |
 
@@ -215,20 +219,32 @@ uv run python app.py
 
 The app starts on `http://0.0.0.0:6790`.
 
-### Initial rest override
+### Startup state
 
-After a short restart you may not want to wait the full rest period before the
-pump can start again:
+By default the controller starts in `AUTO` and decides on the first tick that
+has both a room temperature and pump data:
+
+| Pump at first tick         | Controller starts in                                    |
+|----------------------------|---------------------------------------------------------|
+| compressor on, hot water   | `DHW`                                                   |
+| compressor on, heating     | `RUNNING` (the run continues)                           |
+| compressor off             | `RESTING` for what is left of `T_MIN_REST` since the compressor last ran, or `IDLE` if that has passed |
+
+The last moment the compressor ran is saved to `run_state.json` in the working
+directory at the end of each run and every 10 minutes during one, so a run
+that ends while the app is down is still mostly accounted for. Without the
+file, or when the clock reads earlier than the saved time, the controller
+rests the full `T_MIN_REST`.
+
+To force a state instead:
 
 ```bash
-# Start with a 10-minute rest instead of 60
-uv run python app.py --initial-rest 10
+# Always rest the full period first
+uv run python app.py --initial-state RESTING
 
-# Start with no rest (pump can start immediately on next tick)
-uv run python app.py --initial-rest 0
+# No rest; the pump can start on the next tick
+uv run python app.py --initial-state IDLE
 ```
-
-Use `--initial-rest 0` only when it's OK that the app starts your pump immediately (if needed).
 
 ---
 
@@ -319,7 +335,9 @@ State transitions are logged explicitly:
 [therminus] → RESTING (compressor stopped)  flow=36.1°C  rest=60min
 ```
 
-On startup, if the pump is already running:
+On startup, the saved run time, then the first full tick's decision:
 ```
-[therminus] startup: compressor already running, → RUNNING
+[therminus] start state AUTO, compressor last seen running: 2026-11-26T09:58:12+01:00
+... | startup: compressor last ran 24 min ago | AUTO → RESTING
 ```
+If the compressor is running, the first tick shows `AUTO → RUNNING`.

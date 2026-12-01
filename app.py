@@ -11,6 +11,8 @@ import json
 import re
 import time
 import traceback
+from datetime import datetime
+from pathlib import Path
 
 from flask import Flask, Response, render_template, jsonify, request
 from controller import HeatPumpController
@@ -34,6 +36,36 @@ sse_clients = []             # list of queue.Queue, one per connected browser
 
 # ── State machine ──────────────────────────────────────────────────────────────
 controller = HeatPumpController()
+
+
+# ── Last-running time ──────────────────────────────────────────────────────────
+# controller.last_running survives restarts in this file, written relative to
+# the working directory like history.json. The controller's AUTO start state
+# uses it to rest for only what is left of the rest period.
+RUN_STATE_FILE = Path("run_state.json")
+_saved_last_running = None   # value last written; only the control thread touches it
+
+
+def _load_last_running() -> datetime | None:
+    try:
+        data = json.loads(RUN_STATE_FILE.read_text())
+        return datetime.fromisoformat(data["last_running"])
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        print(f"[therminus] run state load error: {e!r}")
+        return None
+
+
+def _save_last_running(ts: datetime) -> None:
+    # Write to a temporary file and rename, so a power cut mid-write leaves
+    # the previous value rather than a truncated file.
+    try:
+        tmp = RUN_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"last_running": ts.isoformat(timespec="seconds")}))
+        tmp.replace(RUN_STATE_FILE)
+    except Exception as e:
+        print(f"[therminus] run state save error: {e!r}")
 
 
 # ── Control logic ──────────────────────────────────────────────────────────────
@@ -61,8 +93,13 @@ def _tick():
         badge    = presenter.badge(controller)
         # add to history log
         event    = history.record_state_event(badge["cls"])
+        last_running = controller.last_running
     if event:
         history.save()
+    global _saved_last_running
+    if last_running is not None and last_running != _saved_last_running:
+        _save_last_running(last_running)
+        _saved_last_running = last_running
     _broadcast(json.dumps({
         "type": "update",
         "ts": ebus.now().isoformat(timespec="seconds"),
@@ -248,19 +285,24 @@ if __name__ == "__main__":
     # fault shows up in the log while it is happening.
     sys.stdout.reconfigure(line_buffering=True)
 
-    _VALID_STATES = ["DHW", "DHW_WAIT", "SUPPRESSED", "IDLE", "RUNNING", "RESTING"]
+    _VALID_STATES = ["AUTO", "DHW", "DHW_WAIT", "SUPPRESSED", "IDLE", "RUNNING", "RESTING"]
     parser = argparse.ArgumentParser(description="Therminus heat pump controller")
     parser.add_argument(
         "-i", "--initial-state",
         choices=_VALID_STATES,
         default=None,
         metavar="STATE",
-        help=f"Override the initial controller state. One of: {', '.join(_VALID_STATES)}. Default: IDLE.",
+        help=(f"Override the initial controller state. One of: {', '.join(_VALID_STATES)}. "
+              "Default: AUTO, which follows the pump and rests only for what is left "
+              "of the rest period since the compressor last ran."),
     )
     args = parser.parse_args()
 
     if args.initial_state is not None:
         controller = HeatPumpController(initial_state=args.initial_state)
+    controller.last_running = _saved_last_running = _load_last_running()
+    print(f"[therminus] start state {controller.state}, compressor last seen running: "
+          f"{controller.last_running.isoformat() if controller.last_running else 'unknown'}")
 
     history.load()
     ebus.start()

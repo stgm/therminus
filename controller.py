@@ -11,6 +11,8 @@ computes a target setpoint. No I/O, no Flask dependencies.
       circulating  circuit running, compressor off
 
   Controller states:
+      AUTO       startup only; replaced on the first full tick by the state
+                 that matches what the pump is doing
       DHW        pump actively making hot water
       DHW_WAIT   DHW just ended; 10-min after-run settling
       IDLE       ready; waiting for pump to start heating
@@ -18,10 +20,16 @@ computes a target setpoint. No I/O, no Flask dependencies.
       RESTING    compressor just stopped; floor distributing; mandatory 60-min pause
 
 Public attributes (read by app.py):
-    state         one of the six controller states above
+    state         one of the controller states above
+    last_running  last moment the compressor was known to be heating (or None)
     target        setpoint (°C) to write to the pump after the last tick
 
 Basic state transitions for this controller:
+    AUTO       → DHW        pump state == dhw
+    AUTO       → RUNNING    pump state == heating
+    AUTO       → RESTING    compressor off, less than 60 min since it was last seen
+                            running (the rest timer continues from that moment)
+    AUTO       → IDLE       compressor off for 60 min or more
     *          → DHW        pump state == dhw  (from any non-DHW state)
     DHW        → DHW_WAIT   pump state != dhw  (DHW just finished; 10-min timer starts)
     DHW_WAIT   → IDLE       10-min timer elapsed
@@ -53,12 +61,30 @@ BAND         = 0.3    # °C — half-width
 # No integral term — UFH thermal dynamics are slow and the pump's own
 # outdoor-reset curve provides long-term correction without windup risk.
 KP           = 1.0
+
+# Outdoor offset. Added to the active setpoint when it is cold outside:
+#   target = clamp(SETPOINT + KP * error + offset, TARGET_MIN, TARGET_MAX)
+#   offset = OUTDOOR_GAIN * max(0, OUTDOOR_BELOW - outdoor_temp)
+# This raises the setpoint before the room drops, where KP only reacts after it
+# has. It still applies when the room sensor stops updating. Raised from 0.33
+# after the nights of 25-27 Nov 2026 (outdoor -0.6 to -2.4 °C), when the room
+# settled at 20.1-20.7 with the setpoint at the old 24.0 ceiling. Expected
+# steady room with 0.40: about 20.9 at -2.4 °C, 21.15 at -5 °C. See analysis/
+# in the therminal repo.
+OUTDOOR_GAIN  = 0.40   # °C setpoint per °C below OUTDOOR_BELOW
+OUTDOOR_BELOW = 5.0    # °C outdoor — no offset at or above this
 TARGET_MIN   = 16.0   # °C — safety floor; never request below this
-TARGET_MAX   = 24.0   # °C — safety ceiling; never request above this
+TARGET_MAX   = 25.0   # °C — safety ceiling; never request above this
 
 # Minimum rest after a run ends (compressor stopped on its own).
 # Gives the floor time to distribute heat before the next cycle.
 T_MIN_REST   = 60 * 60   # seconds (60 min)
+
+# While RUNNING, refresh last_running at least this often. app.py saves it to
+# disk, so after a restart the rest timer can continue from the last moment
+# the compressor was known to run, even if the run ended while Therminus was
+# down.
+LAST_RUNNING_INTERVAL = 10 * 60  # seconds
 
 # After DHW ends, wait this long before leaving DHW_WAIT state.
 # Prevents mistaking a post-DHW after-run on the heating circuit for a new heating cycle.
@@ -74,13 +100,25 @@ IDLE_TEMP    = 15.0   # °C
 SUPPRESSED_TEMP      = 10.0   # °C
 
 
+def outdoor_offset(outdoor_temp: float | None) -> float:
+    """Setpoint offset for cold weather. 0 when the reading is missing or
+    implausible (the bus has returned values like -1638.4)."""
+    if outdoor_temp is None or not (-30.0 <= outdoor_temp <= 40.0):
+        return 0.0
+    return OUTDOOR_GAIN * max(0.0, OUTDOOR_BELOW - outdoor_temp)
+
 
 class HeatPumpController:
     def __init__(self, initial_state: str | None = None):
         # Public — readable by app.py
-        self.state       = initial_state if initial_state is not None else "IDLE"
+        self.state       = initial_state if initial_state is not None else "AUTO"
         self.pump        = "dormant"   # last known pump state: dhw|dormant|heating|circulating
         self.target      = IDLE_TEMP
+
+        # Last moment the compressor was known to be heating (ebus.now()), or
+        # None if unknown. app.py loads it at startup and saves it when it
+        # changes; AUTO uses it to decide how much rest is left.
+        self.last_running = None
 
         # Private
         self._setpoint    = SETPOINT
@@ -172,6 +210,9 @@ class HeatPumpController:
             # DHW wins from any non-DHW/DHW_WAIT state.
             self._transition("DHW")
 
+        elif self.state == "AUTO":
+            self._start_from_pump(pump)
+
         elif self.state == "DHW":
             if pump != "dhw":
                 # DHW just stopped. In this case we move to DHW_WAIT, which
@@ -198,6 +239,12 @@ class HeatPumpController:
         elif self.state == "RUNNING":
             if pump != "heating":
                 self._transition("RESTING")
+
+        if pump == "heating":
+            now = ebus.now()
+            if (self.last_running is None
+                    or (now - self.last_running).total_seconds() >= LAST_RUNNING_INTERVAL):
+                self.last_running = now
 
         # ── Phase 2: compute room target ──────────────────────────────────────
 
@@ -231,8 +278,9 @@ class HeatPumpController:
             # "active" strategy
             # regulate a little based on room temperature: the heat pump combines
             # with outside temp and heat curve to calculate required flow temp
-            self.log.extra = "active"
-            self._set_active_target(self._current_temp, self.error())
+            offset = outdoor_offset(telemetry.outdoor_temp)
+            self.log.extra = f"active +{offset:.1f} out" if offset > 0 else "active"
+            self._set_active_target(self._current_temp, self.error(), offset)
 
         # ── Phase 3: disable circulation ──────────────────────────────────────
         #
@@ -282,17 +330,51 @@ class HeatPumpController:
         self.log.extra = f"{self.state} → {new_state}"
         if self.state == "RUNNING" and new_state != "RUNNING":
             self.night_mode.run_ended()
+            # The exact end of the run, so a restart can rest for only the remainder.
+            self.last_running = ebus.now()
         if new_state == "RUNNING":
             self.night_mode.run_started()
         self.state        = new_state
         self._state_since = time.monotonic_ns()
 
+    def _start_from_pump(self, pump: str) -> None:
+        """
+        Leave AUTO for the state that matches the pump. DHW is handled by the
+        caller. A running compressor is kept running. A stopped one rests for
+        whatever is left of T_MIN_REST since it was last seen running, so a
+        restart neither cuts a run short nor adds a full rest period.
+
+        If last_running is unknown, or the clock reads earlier than it (the Pi
+        has no RTC, and its clock can come up behind after a power cut), it
+        rests the full T_MIN_REST, as before.
+        """
+        if pump == "heating":
+            self._transition("RUNNING")
+            return
+
+        since = None
+        if self.last_running is not None:
+            since = (ebus.now() - self.last_running).total_seconds()
+        if since is None or since < 0:
+            since = 0.0
+            self.log.extra = "startup: last run unknown, full rest"
+        else:
+            self.log.extra = f"startup: compressor last ran {since/60:.0f} min ago"
+
+        if since >= T_MIN_REST:
+            self._transition("IDLE")
+        else:
+            self._transition("RESTING")
+            # Continue the rest timer from the moment the compressor last ran.
+            self._state_since = time.monotonic_ns() - int(since * 1e9)
+
     def night_limit_reached(self) -> bool:
         return self.night_mode.limit_reached()
 
-    def _set_active_target(self, current_temp: float, error: float) -> None:
-        """Set target using the Vaillant active algorithm: mirror room error onto flow setpoint."""
-        self.target = round(max(TARGET_MIN, min(TARGET_MAX, SETPOINT + KP * error)), 1)
+    def _set_active_target(self, current_temp: float, error: float, offset: float = 0.0) -> None:
+        """Set target using the Vaillant active algorithm: mirror room error onto flow setpoint,
+        plus the outdoor offset."""
+        self.target = round(max(TARGET_MIN, min(TARGET_MAX, SETPOINT + KP * error + offset)), 1)
 
     def _set_idle_target(self) -> None:
         """Set target to idle temp — low enough that the pump will not run its compressor."""
