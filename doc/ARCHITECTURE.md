@@ -66,13 +66,14 @@ The outer control loop is a three-state bang-bang machine:
                at minimum T_MIN_REST_SHORT or T_MIN_REST_LONG seconds
                depending on how the previous run ended.
 
-  RUNNING  →  write SETPOINT + Kp * error every tick (pure proportional).
-               This is standard heat pump room compensation: a proportional
-               nudge above or below the setpoint, clamped to [TARGET_MIN,
-               TARGET_MAX]. No integral term is used — the slow thermal mass
-               of UFH means integration adds complexity without meaningful
-               benefit, and the pump's own heating curve already provides
-               long-term correction via outdoor reset.
+  RUNNING  →  write SETPOINT + Kp * error + offset + integral every tick,
+               clamped to [TARGET_MIN, TARGET_MAX]. This is standard heat pump
+               room compensation: a proportional nudge above or below the
+               setpoint. The integral (8 h integral time, ±1.0 °C) removes the
+               offset that proportional control leaves when the pump's heating
+               curve is short. It only changes while RUNNING with a fresh room
+               reading, and not downward at minimum compressor speed. See
+               "Integral term" in README.md.
 
   WARMING  →  a special state entered when the floor has gone cold during a
                rest period (flow temp below FLOOR_COMFORT_TEMP) while the

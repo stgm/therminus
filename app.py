@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import Flask, Response, render_template, jsonify, request
-from controller import HeatPumpController
+from controller import HeatPumpController, INTEGRAL_LIMIT
 from history import DayHistory
 import ebus
 import weather
@@ -38,31 +38,50 @@ sse_clients = []             # list of queue.Queue, one per connected browser
 controller = HeatPumpController()
 
 
-# ── Last-running time ──────────────────────────────────────────────────────────
-# controller.last_running survives restarts in this file, written relative to
-# the working directory like history.json. The controller's AUTO start state
-# uses it to rest for only what is left of the rest period.
+# ── Run state ──────────────────────────────────────────────────────────────────
+# controller.last_running and controller.integral survive restarts in this
+# file, written relative to the working directory like history.json. The
+# controller's AUTO start state uses last_running to rest for only what is left
+# of the rest period. The integral takes hours to build up, so it is kept too.
 RUN_STATE_FILE = Path("run_state.json")
-_saved_last_running = None   # value last written; only the control thread touches it
+INTEGRAL_SAVE_STEP = 0.01   # °C — save when the integral has moved this much
+# Values last written; only the control thread touches these.
+_saved_last_running = None
+_saved_integral = 0.0
 
 
-def _load_last_running() -> datetime | None:
+def _load_run_state() -> tuple[datetime | None, float]:
     try:
         data = json.loads(RUN_STATE_FILE.read_text())
-        return datetime.fromisoformat(data["last_running"])
     except FileNotFoundError:
-        return None
+        return None, 0.0
     except Exception as e:
         print(f"[therminus] run state load error: {e!r}")
-        return None
+        return None, 0.0
+    last_running = None
+    integral = 0.0
+    try:
+        if data.get("last_running"):
+            last_running = datetime.fromisoformat(data["last_running"])
+    except Exception as e:
+        print(f"[therminus] run state last_running error: {e!r}")
+    try:
+        integral = float(data.get("integral", 0.0))
+        integral = max(-INTEGRAL_LIMIT, min(INTEGRAL_LIMIT, integral))
+    except Exception as e:
+        print(f"[therminus] run state integral error: {e!r}")
+    return last_running, integral
 
 
-def _save_last_running(ts: datetime) -> None:
+def _save_run_state(last_running: datetime | None, integral: float) -> None:
     # Write to a temporary file and rename, so a power cut mid-write leaves
     # the previous value rather than a truncated file.
     try:
         tmp = RUN_STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"last_running": ts.isoformat(timespec="seconds")}))
+        tmp.write_text(json.dumps({
+            "last_running": last_running.isoformat(timespec="seconds") if last_running else None,
+            "integral": round(integral, 4),
+        }))
         tmp.replace(RUN_STATE_FILE)
     except Exception as e:
         print(f"[therminus] run state save error: {e!r}")
@@ -94,12 +113,15 @@ def _tick():
         # add to history log
         event    = history.record_state_event(badge["cls"])
         last_running = controller.last_running
+        integral = controller.integral
     if event:
         history.save()
-    global _saved_last_running
-    if last_running is not None and last_running != _saved_last_running:
-        _save_last_running(last_running)
+    global _saved_last_running, _saved_integral
+    if ((last_running is not None and last_running != _saved_last_running)
+            or abs(integral - _saved_integral) >= INTEGRAL_SAVE_STEP):
+        _save_run_state(last_running, integral)
         _saved_last_running = last_running
+        _saved_integral = integral
     _broadcast(json.dumps({
         "type": "update",
         "ts": ebus.now().isoformat(timespec="seconds"),
@@ -300,9 +322,11 @@ if __name__ == "__main__":
 
     if args.initial_state is not None:
         controller = HeatPumpController(initial_state=args.initial_state)
-    controller.last_running = _saved_last_running = _load_last_running()
+    controller.last_running, controller.integral = _load_run_state()
+    _saved_last_running, _saved_integral = controller.last_running, controller.integral
     print(f"[therminus] start state {controller.state}, compressor last seen running: "
-          f"{controller.last_running.isoformat() if controller.last_running else 'unknown'}")
+          f"{controller.last_running.isoformat() if controller.last_running else 'unknown'}, "
+          f"integral {controller.integral:+.2f}")
 
     history.load()
     ebus.start()

@@ -51,9 +51,10 @@ After the rest period, two conditions can trigger a move to RUNNING:
   itself hasn't cooled enough yet.
 
 **RUNNING** — Therminus writes a proportional setpoint:
-`SETPOINT + KP × (SETPOINT − room_temp) + offset`, where
+`SETPOINT + KP × (SETPOINT − room_temp) + offset + integral`, where
 `offset = OUTDOOR_GAIN × max(0, OUTDOOR_BELOW − outdoor_temp)` raises the
-setpoint in cold weather before the room cools down. The pump responds by
+setpoint in cold weather before the room cools down, and `integral` makes up
+for the pump curve being short (see below). The pump responds by
 heating the floor to whatever water temperature its heating curve prescribes
 for that demand level. RUNNING ends when:
 
@@ -61,14 +62,38 @@ for that demand level. RUNNING ends when:
 - the pump's compressor stops while the three-way valve confirms it was on
   the heating circuit (not domestic hot water).
 
-### Why not a full PID?
+### Integral term
 
-UFH floors have enormous thermal mass — room temperature changes lag hours
-behind water temperature changes. An integral term winds up aggressively while
-the floor is slow to respond, then overshoots badly. The pump's own outdoor
-reset curve already provides the long-term correction an integral would add,
-without the instability. Proportional-only is simpler, easier to reason about,
-and works well here.
+With `KP` alone the room settles where the remaining error makes up for the
+pump curve being short. In Nov/Dec 2026 the curve was 1–1.5 °C of flow short of
+what holds 21.0, and the room settled at 20.6–20.7 at 4.5–7 °C outdoor. The
+same shortfall made the pump stop itself at minimum speed: its own target flow
+was below what the compressor delivers at 30 rps.
+
+The integral adds `KP × error × dt / INTEGRAL_TIME` each tick, with
+`INTEGRAL_TIME` 8 hours. That is long compared with the floor's response of a
+few hours, so it cannot push the room far past the setpoint before the room
+responds. To keep it from building up while the pump cannot act on it:
+
+- it only changes while RUNNING, with a room reading at most 30 minutes old
+  (`ROOM_STALE`); during DHW, rest, idle and the night limit it keeps its value;
+- it does not go down while the compressor is at minimum speed, because the
+  pump cannot lower its output further and a lower target only makes it stop
+  sooner;
+- it does not go up while the target is at `TARGET_MAX`;
+- it is limited to ±`INTEGRAL_LIMIT` (1.0 °C).
+
+It is saved with the last-running time in `run_state.json`, so a restart does
+not lose hours of build-up. The log shows it as `+0.35 int`, with the reason in
+brackets when it was held.
+
+### Run extender release
+
+The run extender raises the pump's minimum flow temperature to keep a run going
+at minimum compressor speed. It lets go once the room has been at
+`SETPOINT + EXTENDER_RELEASE` (21.2) or above for an hour. It used to let go at
+21.0. On 30 Nov 2026 that ended a run at 18:58, the pump stopped itself at
+20:27, and with the 60-minute rest the compressor was off for 90 minutes.
 
 ### Why bang-bang as the outer loop?
 
@@ -199,6 +224,10 @@ All configuration lives at the top of `app.py` and `controller.py`.
 | `KP`                 | `1.0`       | Proportional gain (1°C error → 1°C nudge)            |
 | `OUTDOOR_GAIN`       | `0.40`      | Setpoint added per °C outdoor below `OUTDOOR_BELOW`  |
 | `OUTDOOR_BELOW`      | `5.0`       | Outdoor temp (°C) below which the offset applies     |
+| `INTEGRAL_TIME`      | `28800`     | Integral time (s); larger is slower                  |
+| `INTEGRAL_LIMIT`     | `1.0`       | Largest integral contribution (± °C setpoint)        |
+| `ROOM_STALE`         | `1800`      | Room reading age (s) after which the integral holds  |
+| `EXTENDER_RELEASE`   | `0.2`       | Room above SETPOINT (°C) at which the extender stops |
 | `BAND`               | `0.3`       | Deadband around setpoint (°C)                        |
 | `T_MIN_REST_SHORT`   | `1800`      | Rest after room-temp stop (30 min)                   |
 | `T_MIN_REST_LONG`    | `3600`      | Rest after compressor-off stop (60 min)              |
@@ -296,6 +325,14 @@ Then call `rest_command.send_room_temp` from an automation that triggers every
 Increase `KP` slightly (try 1.2 or 1.5). This asks the pump for a higher water
 temperature when the room is cold. Don't go too high — the pump's own modulation
 handles the final approach.
+
+### Room settles below setpoint
+
+The integral should remove this over 8–24 hours. If the room settles below the
+setpoint for longer, check the log for `int` values held at `+1.00` (the limit
+is too low, or the heat curve too flat) or reasons in brackets that keep it
+from changing. If the room swings above and below the setpoint over several
+hours, `INTEGRAL_TIME` is too short.
 
 ### Pump cycles too frequently
 

@@ -40,8 +40,12 @@ class RunExtender:
         return int(time.monotonic()) - self._started_at
 
     def stop(self) -> tuple[float | None, str | None]:
+        # Called on every tick outside RUNNING. Reset the run timer each time,
+        # so elapsed() counts from the start of the next run. It used to reset
+        # only when the extender was active, and then kept counting from an
+        # earlier run.
+        self._started_at = None
         if self._extender_is_running:
-            self._started_at = None
             self._extender_is_running = False
             return MIN_FLOW_TEMP, "[extender] asked to stop"
         else:

@@ -56,11 +56,33 @@ SETPOINT     = 21.0   # °C
 BAND         = 0.3    # °C — half-width
 
 # Proportional gain. During RUNNING:
-#   target = clamp(SETPOINT + KP * error, TARGET_MIN, TARGET_MAX)
+#   target = clamp(SETPOINT + KP * error + offset + integral, TARGET_MIN, TARGET_MAX)
 # KP = 1.0 means: 1°C below setpoint → request 1°C above setpoint from pump.
-# No integral term — UFH thermal dynamics are slow and the pump's own
-# outdoor-reset curve provides long-term correction without windup risk.
 KP           = 1.0
+
+# Integral term. With KP alone the room settles where the remaining error
+# makes up for the pump curve being short: about 20.6-20.7 at 4.5-7 °C outdoor
+# in Nov/Dec 2026 (about 1-1.5 °C of flow short). The integral adds
+# KP * error * dt / INTEGRAL_TIME per tick until the error is gone.
+#   - It only changes while RUNNING with a room reading at most ROOM_STALE old.
+#     During DHW, rest, idle and the night limit it keeps its value.
+#   - It does not go down while the compressor is at minimum speed: the pump
+#     cannot lower its output any further, and a lower target only makes it
+#     stop sooner (as on 30 Nov 2026 at 20:27).
+#   - It does not go up while the target is at TARGET_MAX.
+#   - It is limited to ±INTEGRAL_LIMIT and saved across restarts by app.py.
+# INTEGRAL_TIME is long compared with the floor's response of a few hours, so
+# the integral cannot push the room far past the setpoint before the room
+# responds.
+INTEGRAL_TIME  = 8 * 60 * 60   # seconds
+INTEGRAL_LIMIT = 1.0           # °C
+ROOM_STALE     = 30 * 60       # seconds — older room readings do not count
+INTEGRAL_MAX_DT = 5 * 60       # seconds — longest step counted between two ticks
+
+# The run extender lets the pump stop once the room is this far above
+# SETPOINT. At 0.0 it released at 21.0 on 30 Nov 2026, and the pump stopped
+# 90 min later because its own curve target was below what the floor needed.
+EXTENDER_RELEASE = 0.2   # °C
 
 # Outdoor offset. Added to the active setpoint when it is cold outside:
 #   target = clamp(SETPOINT + KP * error + offset, TARGET_MIN, TARGET_MAX)
@@ -131,8 +153,13 @@ class HeatPumpController:
 
         self.log = Logger()
 
-        # Last known sensor value
+        # Last known sensor value, and when it arrived (time.monotonic())
         self._current_temp     = None
+        self._temp_updated_at  = None
+
+        # Integral term (°C of setpoint). Public so app.py can save and load it.
+        self.integral          = 0.0
+        self._integral_tick_at = None
 
     def _pump_state(self, telemetry: ebus.Telemetry) -> str:
         """
@@ -160,6 +187,7 @@ class HeatPumpController:
     def update_temp(self, temp: float):
         """Update the known room temperature without running a full tick."""
         self._current_temp = temp
+        self._temp_updated_at = time.monotonic()
 
     def error(self):
         return SETPOINT - self._current_temp
@@ -279,8 +307,14 @@ class HeatPumpController:
             # regulate a little based on room temperature: the heat pump combines
             # with outside temp and heat curve to calculate required flow temp
             offset = outdoor_offset(telemetry.outdoor_temp)
-            self.log.extra = f"active +{offset:.1f} out" if offset > 0 else "active"
-            self._set_active_target(self._current_temp, self.error(), offset)
+            hold = self._update_integral(telemetry, self.error())
+            self.log.extra = (
+                "active"
+                + (f" +{offset:.1f} out" if offset > 0 else "")
+                + f" {self.integral:+.2f} int"
+                + (f" ({hold})" if hold else "")
+            )
+            self._set_active_target(self._current_temp, self.error(), offset + self.integral)
 
         # ── Phase 3: disable circulation ──────────────────────────────────────
         #
@@ -300,7 +334,8 @@ class HeatPumpController:
         # heat pump; if not required, set minimum to a safe default (15ºC).
 
         if self.state == "RUNNING":
-            desired_min_flow_temp, self.log.extra = self.run_extender.run(self._current_temp >= SETPOINT, telemetry)
+            desired_min_flow_temp, self.log.extra = self.run_extender.run(
+                self._current_temp >= SETPOINT + EXTENDER_RELEASE, telemetry)
         else:
             desired_min_flow_temp, self.log.extra = self.run_extender.stop()
 
@@ -368,12 +403,34 @@ class HeatPumpController:
             # Continue the rest timer from the moment the compressor last ran.
             self._state_since = time.monotonic_ns() - int(since * 1e9)
 
+    def _update_integral(self, telemetry: ebus.Telemetry, error: float) -> str | None:
+        """
+        Add this tick's share to the integral. Returns why it was held, or None
+        when it changed. See INTEGRAL_TIME for the rules.
+        """
+        now = time.monotonic()
+        dt = 0.0 if self._integral_tick_at is None else now - self._integral_tick_at
+        self._integral_tick_at = now
+        dt = min(dt, INTEGRAL_MAX_DT)
+
+        if self.state != "RUNNING":
+            return "hold: not running"
+        if self._temp_updated_at is None or now - self._temp_updated_at > ROOM_STALE:
+            return "hold: room reading stale"
+        delta = KP * error * dt / INTEGRAL_TIME
+        if delta < 0 and telemetry.is_compressor_running_at_min():
+            return "hold: compressor at minimum"
+        if delta > 0 and self.target >= TARGET_MAX:
+            return "hold: target at maximum"
+        self.integral = max(-INTEGRAL_LIMIT, min(INTEGRAL_LIMIT, self.integral + delta))
+        return None
+
     def night_limit_reached(self) -> bool:
         return self.night_mode.limit_reached()
 
     def _set_active_target(self, current_temp: float, error: float, offset: float = 0.0) -> None:
         """Set target using the Vaillant active algorithm: mirror room error onto flow setpoint,
-        plus the outdoor offset."""
+        plus the outdoor offset and the integral term (both passed in offset)."""
         self.target = round(max(TARGET_MIN, min(TARGET_MAX, SETPOINT + KP * error + offset)), 1)
 
     def _set_idle_target(self) -> None:
